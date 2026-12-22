@@ -274,7 +274,7 @@ body.light{--red:#087c3d;--green:#087c3d;--blue:#087c3d}
 <div class="messages" id="messages"><div class="empty-state chat-empty-state">المحادثة فارغة حالياً. ما في رسائل جاهزة أو أشخاص وهميين.</div></div>
 <form class="composer" id="messageForm"><button class="emoji-btn" id="imageBtn" title="إرفاق صورة" type="button">▧</button><button class="emoji-btn" id="recordBtn" title="تسجيل صوتي" type="button">🎙</button><button class="emoji-btn" id="emojiBtn" type="button">☺</button><input autocomplete="off" id="messageInput" placeholder="اكتب رسالتك هنا..."/><button aria-label="إرسال" class="send-btn">➤</button></form>
 <div class="chat-tools"><button id="gamesBtn" type="button">🎮 الألعاب</button><button hidden="" id="addFriendBtn">＋ أضف صديق</button><button id="chatReportBtn">⚑ إبلاغ</button><button id="chatBlockBtn">⊘ حظر</button><button class="end-chat" id="endChat">إنهاء المحادثة ☎</button></div>
-<p class="local-warning" style="margin:8px 14px">تنبيه: الواجهة جاهزة، لكن إرسال الرسائل والوسائط والمكالمات والبلاغات والحظر وطلبات الصداقة يحتاج ربط الخادم.</p>
+<p class="local-warning" style="margin:8px 14px">الرسائل نصية. الصور والمكالمات وطلبات الصداقة لسه ما متاحة.</p>
 <input accept="image/*" hidden="" id="imageInput" type="file"/>
 </div>
 </div>
@@ -546,6 +546,98 @@ try{
     messagingSenderId:"401604639246",
     appId:"1:401604639246:web:0d516efbf2b1ae1b575a5f"
   }));
+  const F=await import(V+"firebase-firestore.js");
+  const db=F.getFirestore(auth.app);
+  const {doc,collection}=F;
+  const pair=(a,b)=>a<b?a+"_"+b:b+"_"+a;
+  const say=m=>toast(m);
+  const peerStatus=t=>$("#chatPeerStatus").textContent=t;
+  let chat=null,peer=null,sid=null,timer=null,subs=[],run=0;
+  const stopWaiting=()=>{run++;clearInterval(timer);timer=null;if(sid){F.deleteDoc(doc(db,"queue",uid)).catch(()=>{});sid=null}};
+  const drop=()=>{stopWaiting();subs.forEach(f=>f());subs=[];chat=peer=null;peerStatus("لا يوجد طرف متصل")};
+  const finish=(page,msg)=>{drop();closeChat(page);if(msg)say(msg)};
+  const end=async page=>{const id=chat;if(id)await F.updateDoc(doc(db,"chats",id),{active:false}).catch(()=>{});finish(page)};
+  function add(m){
+    $("#messages .chat-empty-state")?.remove();
+    const row=document.createElement("div");row.className="message-row"+(m.from===uid?" mine":"");
+    const b=document.createElement("div");b.className="bubble";b.textContent=m.text;
+    row.append(b);$("#messages").append(row);$("#messages").scrollTop=$("#messages").scrollHeight;updateFriendThreshold();
+  }
+  function watch(id){
+    subs.push(F.onSnapshot(doc(db,"chats",id),s=>{
+      if(!s.exists())return;const d=s.data();
+      if(!d.active){if(chat===id)finish("chat","انتهت المحادثة");return}
+      if(chat)return;
+      chat=id;clearInterval(timer);sid=null;run++;
+      peer=d.users.find(u=>u!==uid);peerStatus("متصل: "+d.names[peer]);say("لقينا ليك زول 🎉");
+      subs.push(F.onSnapshot(F.query(collection(db,"chats",id,"messages"),F.orderBy("at")),q=>q.docChanges().forEach(c=>{if(c.type==="added")add(c.doc.data())}),fail2));
+    },fail2));
+  }
+  const fail2=e=>say("حصل خطأ: "+(e.code||e.message));
+  async function tryMatch(room,me){
+    const q=await F.getDocs(F.query(collection(db,"queue"),F.orderBy("ts","desc"),F.limit(20)));
+    for(const c of q.docs){
+      const o=c.data(),other=c.id;
+      if(other===uid||Date.now()-o.ts.toMillis()>45000)continue;
+      if(room!=="world"&&o.room!=="world"&&o.room!==room)continue;
+      try{
+        const id=await F.runTransaction(db,async t=>{
+          const w=await t.get(doc(db,"queue",other));
+          const blocked=await t.get(doc(db,"blocks",pair(uid,other)));
+          const mine=sid?await t.get(doc(db,"queue",uid)):null;
+          if(!w.exists()||blocked.exists()||(mine&&!mine.exists()))return null;
+          const d=w.data();
+          t.set(doc(db,"chats",d.sid),{users:[other,uid],names:{[other]:d.name,[uid]:me},active:true,created:F.serverTimestamp()});
+          t.delete(doc(db,"queue",other));
+          if(mine)t.delete(doc(db,"queue",uid));
+          return d.sid;
+        });
+        if(id){subs.forEach(f=>f());subs=[];sid=null;watch(id);return true}
+      }catch(e){console.warn(e)}
+    }
+    return false;
+  }
+  async function search(){
+    if(!uid||!joined()){say("انتظر الاتصال وأكمل الدخول");return}
+    if(chat)await end("chat");else drop();
+    const c=$("#matchCountry").value,room=c!=="all"?c:$("#matchRegion").value,me=get("adilchat_name"),my=++run;
+    set("adilchat_match_region",$("#matchRegion").value);set("adilchat_match_country",c);
+    showPage("chat");peerStatus("جاري البحث...");
+    try{
+      if(await tryMatch(room,me)||my!==run)return;
+      sid=doc(collection(db,"chats")).id;
+      const mine=doc(db,"queue",uid);
+      await F.setDoc(mine,{name:me,room,sid,ts:F.serverTimestamp()});
+      watch(sid);
+      let n=0;timer=setInterval(()=>{
+        if(++n%2===0&&sid)F.updateDoc(mine,{ts:F.serverTimestamp()}).catch(()=>{});
+        tryMatch(room,me).catch(fail2);
+      },10000);
+    }catch(e){peerStatus("تعذر البحث");fail2(e)}
+  }
+  async function block(reason){
+    if(!chat){say("ما في زول متصل");return}
+    const id=chat,other=peer;
+    try{
+      if(reason)await F.addDoc(collection(db,"reports"),{from:uid,against:other,chat:id,reason,at:F.serverTimestamp()});
+      const ref=doc(db,"blocks",pair(uid,other));
+      if(!(await F.getDoc(ref)).exists())await F.setDoc(ref,{users:[uid,other],at:F.serverTimestamp()});
+      await end("home");say(reason?"وصل البلاغ وتم الحظر":"تم الحظر");
+    }catch(e){fail2(e)}
+  }
+  const on=(sel,fn)=>document.addEventListener("click",e=>{if(e.target.closest(sel)){e.stopPropagation();fn()}},true);
+  on("#cancelMatch",search);
+  on("#endChat",()=>chat?end("home"):finish("home"));
+  on("#chatBlockBtn",()=>{if(confirm("حظر هذا الزول نهائياً؟"))block()});
+  on("#reportDialog .start-btn",()=>{const i=[...document.querySelectorAll("[name=reason]")].findIndex(r=>r.checked);block(["محتوى غير لائق","إزعاج أو إساءة","حساب مزيف"][i])});
+  document.addEventListener("submit",async e=>{
+    if(e.target.id!=="messageForm")return;e.preventDefault();e.stopPropagation();
+    const input=$("#messageInput"),text=input.value.trim().slice(0,500);if(!text)return;
+    if(!chat){say("لسه ما لقينا ليك زول. اضغط محادثة جديدة");return}
+    input.value="";
+    F.addDoc(collection(db,"chats",chat,"messages"),{from:uid,text,at:F.serverTimestamp()}).catch(fail2);
+  },true);
+  addEventListener("pagehide",stopWaiting);
   onAuthStateChanged(auth,user=>{
     if(!user){signInAnonymously(auth).catch(fail);return}
     uid=user.uid;status.textContent="تم الاتصال ✅";
